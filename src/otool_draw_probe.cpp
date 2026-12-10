@@ -1,22 +1,39 @@
 #include "otool_draw_probe.h"
 #include "otool_lvgl_metrics.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "src/draw/sw/lv_draw_sw.h"
 
 namespace otool::draw_probe {
 namespace {
 Window window;
+std::atomic<uint32_t> s_core_calls[2]{};
+std::atomic<uint32_t> s_core_us[2]{};
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "Draw core probe must be lock-free");
+
 template<class Call> void measured(metrics::Kind kind, Call call) {
     if (!window.enabled()) { call(); return; }
     const uint64_t started = esp_timer_get_time();
     if (!window.remaining_us(started)) { call(); return; }
     call();
     const uint64_t now = esp_timer_get_time();
-    metrics::recorder.record(kind, now - started, now);
+    const uint32_t dur = uint32_t(now - started);
+    metrics::recorder.record(kind, dur, now);
+    const BaseType_t cid = xPortGetCoreID();
+    const unsigned core = (cid >= 0 && cid < 2) ? unsigned(cid) : 0u;
+    s_core_calls[core].fetch_add(1, std::memory_order_relaxed);
+    s_core_us[core].fetch_add(dur, std::memory_order_relaxed);
 }
 }
 bool arm(unsigned seconds) { return window.arm(seconds, esp_timer_get_time()); }
 uint32_t remaining_us() { return window.remaining_us(esp_timer_get_time()); }
+CoreStats core_stats() {
+    return {{s_core_calls[0].load(std::memory_order_relaxed),
+             s_core_calls[1].load(std::memory_order_relaxed)},
+            {s_core_us[0].load(std::memory_order_relaxed),
+             s_core_us[1].load(std::memory_order_relaxed)}};
+}
 }
 
 // Linker wrappers keep the installed SDK and managed LVGL sources intact.

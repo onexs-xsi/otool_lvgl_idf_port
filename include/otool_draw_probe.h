@@ -36,6 +36,11 @@ public:
 private:
     std::atomic<uint32_t> revision_{0}, inactive_{0}, low_{0}, high_{0};
 };
+struct CoreStats {
+    uint32_t calls[2];
+    uint32_t total_us_mod32[2];
+};
 bool arm(unsigned seconds);
 uint32_t remaining_us();
+CoreStats core_stats();
 }

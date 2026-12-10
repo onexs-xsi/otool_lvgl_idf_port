@@ -62,6 +62,29 @@ public:
         out = {sequence, (uint64_t(item.time_high.load()) << 32) | item.time.load(), item.kind.load(), item.duration.load(), item.context.load()};
         return item.sequence.load(std::memory_order_acquire) == sequence;
     }
+    struct DisplayStats {
+        uint32_t ppa_partial_frames;
+        uint32_t ppa_full_frames;
+        uint32_t ppa_pixels_mod32;
+        uint32_t ppa_screen_pixels;
+        int32_t lvgl_task_core;
+    };
+    void record_ppa(bool partial, uint32_t rotated_pixels, uint32_t screen_pixels) {
+        if (partial) ppa_partial_frames_.fetch_add(1, std::memory_order_relaxed);
+        else ppa_full_frames_.fetch_add(1, std::memory_order_relaxed);
+        ppa_pixels_.fetch_add(rotated_pixels, std::memory_order_relaxed);
+        ppa_screen_pixels_.store(screen_pixels, std::memory_order_relaxed);
+    }
+    void set_lvgl_task_core(int32_t core) {
+        lvgl_task_core_.store(core, std::memory_order_relaxed);
+    }
+    DisplayStats display_stats() const {
+        return {ppa_partial_frames_.load(std::memory_order_relaxed),
+                ppa_full_frames_.load(std::memory_order_relaxed),
+                ppa_pixels_.load(std::memory_order_relaxed),
+                ppa_screen_pixels_.load(std::memory_order_relaxed),
+                lvgl_task_core_.load(std::memory_order_relaxed)};
+    }
 private:
     struct AtomicSample {
         std::atomic<uint32_t> count{0}, last{0}, maximum{0}, over{0}, total{0}, event_time{0};
@@ -70,6 +93,8 @@ private:
         std::atomic<uint32_t> sequence{0}, time{0}, time_high{0}, kind{0}, duration{0}, context{0};
     } events_[event_count];
     std::atomic<uint32_t> cursor_{0};
+    std::atomic<uint32_t> ppa_partial_frames_{0}, ppa_full_frames_{0}, ppa_pixels_{0}, ppa_screen_pixels_{0};
+    std::atomic<int32_t> lvgl_task_core_{-1};
 };
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "Metrics must be ISR safe");
 extern Recorder recorder;

@@ -139,15 +139,16 @@ static bool lvgl_task_take_lock(void)
     return false;
 }
 
-static void lvgl_tick_cb(void *arg)
+static uint32_t lvgl_tick_get_cb(void)
 {
-    lv_tick_inc(*(int *)arg);
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
 }
 
 // LVGL 任务
 static void lvgl_task(void *arg)
 {
-    ESP_LOGI(TAG, "LVGL task started");
+    ESP_LOGI(TAG, "LVGL task started on core %d", (int)xPortGetCoreID());
+    otool::metrics::recorder.set_lvgl_task_core((int32_t)xPortGetCoreID());
 
     // 等待一小段时间让系统稳定
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -223,32 +224,10 @@ esp_err_t otool_lvgl_port_init(const otool_lvgl_port_cfg_t *cfg)
 
     s_port_ctx.task_max_sleep_ms = cfg->task_max_sleep_ms;
 
-    // 创建 LVGL tick 定时器
-    static int timer_period_ms;
-    timer_period_ms = cfg->timer_period_ms;
-
-    const esp_timer_create_args_t timer_args = {
-        .callback = lvgl_tick_cb,
-        .arg = &timer_period_ms,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "lvgl_tick",
-        .skip_unhandled_events = false,
-    };
-
-    esp_err_t ret = esp_timer_create(&timer_args, &s_port_ctx.tick_timer);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to create LVGL tick timer: %s", esp_err_to_name(ret));
-        vSemaphoreDelete(s_port_ctx.lvgl_mutex);
-        return ret;
-    }
-
-    ret = esp_timer_start_periodic(s_port_ctx.tick_timer, cfg->timer_period_ms * 1000);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start LVGL tick timer: %s", esp_err_to_name(ret));
-        esp_timer_delete(s_port_ctx.tick_timer);
-        vSemaphoreDelete(s_port_ctx.lvgl_mutex);
-        return ret;
-    }
+    // 使用 1ms 精度的直接硬件时间回调替代 5ms 周期 esp_timer：
+    // 消除 Core 0 上 200Hz 定时中断，并避免 lvgl_task 在 5ms 量化窗口内空转唤醒（300+Hz）。
+    lv_tick_set_cb(lvgl_tick_get_cb);
+    s_port_ctx.tick_timer = NULL;
 
     // 创建 LVGL 任务
     s_port_ctx.running = true;
@@ -261,8 +240,6 @@ esp_err_t otool_lvgl_port_init(const otool_lvgl_port_cfg_t *cfg)
     StackType_t *stack = (StackType_t *)heap_caps_malloc(cfg->task_stack, stack_caps);
     if (stack == NULL) {
         ESP_LOGE(TAG, "Failed to allocate task stack");
-        esp_timer_stop(s_port_ctx.tick_timer);
-        esp_timer_delete(s_port_ctx.tick_timer);
         vSemaphoreDelete(s_port_ctx.lvgl_mutex);
         return ESP_ERR_NO_MEM;
     }
@@ -282,8 +259,6 @@ esp_err_t otool_lvgl_port_init(const otool_lvgl_port_cfg_t *cfg)
     if (s_port_ctx.task_handle == NULL) {
         ESP_LOGE(TAG, "Failed to create LVGL task");
         heap_caps_free(stack);
-        esp_timer_stop(s_port_ctx.tick_timer);
-        esp_timer_delete(s_port_ctx.tick_timer);
         vSemaphoreDelete(s_port_ctx.lvgl_mutex);
         return ESP_ERR_NO_MEM;
     }
@@ -356,19 +331,18 @@ void otool_lvgl_port_unlock(void)
 
 esp_err_t otool_lvgl_port_stop(void)
 {
-    if (s_port_ctx.tick_timer == NULL) {
+    if (!s_port_ctx.initialized) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_timer_stop(s_port_ctx.tick_timer);
+    return s_port_ctx.tick_timer ? esp_timer_stop(s_port_ctx.tick_timer) : ESP_OK;
 }
 
 esp_err_t otool_lvgl_port_resume(void)
 {
-    if (s_port_ctx.tick_timer == NULL) {
+    if (!s_port_ctx.initialized) {
         return ESP_ERR_INVALID_STATE;
     }
-    // 获取原来的周期并重新启动
-    return esp_timer_start_periodic(s_port_ctx.tick_timer, 5 * 1000);  // 默认 5ms
+    return s_port_ctx.tick_timer ? esp_timer_start_periodic(s_port_ctx.tick_timer, 5 * 1000) : ESP_OK;
 }
 
 esp_err_t otool_lvgl_port_task_wake(otool_lvgl_port_event_type_t event, void *param)
