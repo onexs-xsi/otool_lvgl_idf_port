@@ -167,11 +167,12 @@ typedef struct {
     void                      *ppa_out_buf[2];
     uint8_t                   ppa_buf_idx;
     size_t                    ppa_buf_size;
-    // Dirty-rect tracking for partial PPA rotation with double-buffered DSI FBs:
-    // the inactive FB lags the active FB by prev_frame_dirty, so rotating
-    // union(cur_frame_dirty, prev_frame_dirty) keeps both FBs bit-identical.
-    otool::ppa_rect::Rect     frame_dirty;
-    otool::ppa_rect::Rect     prev_frame_dirty;
+    // Multi-rect dirty tracking for partial PPA rotation with double-buffered DSI FBs:
+    // the inactive FB lags the active FB by prev_frame_dirty, so rotating the
+    // coalesced disjoint list merge(cur_frame_dirty, prev_frame_dirty) keeps both
+    // FBs bit-identical without inflating disjoint UI bands to full-screen.
+    otool::ppa_rect::RectList frame_dirty;
+    otool::ppa_rect::RectList prev_frame_dirty;
     uint8_t                   ppa_full_sync_frames = 2;
 #endif
 
@@ -224,8 +225,8 @@ static esp_err_t ppa_rotate_init(otool_disp_ctx_t *ctx, size_t buffer_size)
     // Just set the buffer size for reference.
     ctx->ppa_buf_size = buffer_size;
     ctx->ppa_buf_idx = 0;
-    ctx->frame_dirty = {};
-    ctx->prev_frame_dirty = {};
+    ctx->frame_dirty.clear();
+    ctx->prev_frame_dirty.clear();
     ctx->ppa_full_sync_frames = 2;
 
     return ESP_OK;
@@ -242,14 +243,14 @@ static void ppa_rotate_deinit(otool_disp_ctx_t *ctx)
     ctx->ppa_out_buf[1] = NULL;
 }
 
-static esp_err_t ppa_do_rotate_region(otool_disp_ctx_t *ctx, const void *in_buf,
+static esp_err_t ppa_do_rotate_regions(otool_disp_ctx_t *ctx, const void *in_buf,
                                        int32_t in_pic_w, int32_t in_pic_h,
-                                       const otool::ppa_rect::Rect &in_rect,
+                                       const otool::ppa_rect::RectList &in_rects,
                                        lv_display_rotation_t rotation,
                                        void **out_buf,
-                                       otool::ppa_rect::Rect *out_rect_out)
+                                       otool::ppa_rect::Rect *out_bounds_out)
 {
-    if (!ctx->ppa_client || !ctx->ppa_out_buf[0] || !in_rect.valid()) {
+    if (!ctx->ppa_client || !ctx->ppa_out_buf[0] || in_rects.count == 0) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -275,61 +276,77 @@ static esp_err_t ppa_do_rotate_region(otool_disp_ctx_t *ctx, const void *in_buf,
             rotation_deg = 270;
             ppa_rotation = PPA_SRM_ROTATION_ANGLE_270;
             break;
-        default:
+        default: {
+            otool::ppa_rect::Rect bounds{};
+            for (uint8_t i = 0; i < in_rects.count; ++i) {
+                bounds = otool::ppa_rect::unite(bounds, in_rects.items[i]);
+            }
             *out_buf = (void *)in_buf;
-            if (out_rect_out) *out_rect_out = in_rect;
+            if (out_bounds_out) *out_bounds_out = bounds;
             return ESP_OK;
+        }
     }
 
     const int32_t out_pic_w = (rotation_deg == 90 || rotation_deg == 270) ? in_pic_h : in_pic_w;
     const int32_t out_pic_h = (rotation_deg == 90 || rotation_deg == 270) ? in_pic_w : in_pic_h;
-    const otool::ppa_rect::Rect out_rect =
-        otool::ppa_rect::map_ccw(in_rect, in_pic_w, in_pic_h, rotation_deg);
-    if (!out_rect.valid() || out_rect.x1 < 0 || out_rect.y1 < 0 ||
-        out_rect.x2 >= out_pic_w || out_rect.y2 >= out_pic_h) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    // Configure PPA SRM operation (ESP-IDF's ppa_do_scale_rotate_mirror handles
-    // row-bounded C2M writeback on in_buf and M2C invalidate on out_buf).
-    ppa_srm_oper_config_t srm_cfg = {};
-    srm_cfg.in.buffer = in_buf;
-    srm_cfg.in.pic_w = (uint32_t)in_pic_w;
-    srm_cfg.in.pic_h = (uint32_t)in_pic_h;
-    srm_cfg.in.block_w = (uint32_t)in_rect.width();
-    srm_cfg.in.block_h = (uint32_t)in_rect.height();
-    srm_cfg.in.block_offset_x = (uint32_t)in_rect.x1;
-    srm_cfg.in.block_offset_y = (uint32_t)in_rect.y1;
-    srm_cfg.in.srm_cm = (bytes_per_pixel == 2) ? PPA_SRM_COLOR_MODE_RGB565 : PPA_SRM_COLOR_MODE_RGB888;
-
-    srm_cfg.out.buffer = current_out_buf;
-    srm_cfg.out.buffer_size = ctx->ppa_buf_size;
-    srm_cfg.out.pic_w = (uint32_t)out_pic_w;
-    srm_cfg.out.pic_h = (uint32_t)out_pic_h;
-    srm_cfg.out.block_offset_x = (uint32_t)out_rect.x1;
-    srm_cfg.out.block_offset_y = (uint32_t)out_rect.y1;
-    srm_cfg.out.srm_cm = (bytes_per_pixel == 2) ? PPA_SRM_COLOR_MODE_RGB565 : PPA_SRM_COLOR_MODE_RGB888;
-
-    srm_cfg.rotation_angle = ppa_rotation;
-    srm_cfg.scale_x = 1.0f;
-    srm_cfg.scale_y = 1.0f;
-    srm_cfg.rgb_swap = 0;
-    srm_cfg.byte_swap = ctx->flags.swap_bytes ? true : false;
-    srm_cfg.mode = PPA_TRANS_MODE_BLOCKING;
+    otool::ppa_rect::Rect out_bounds{};
+    uint32_t rotated_pixels = 0;
 
     {
         Measure measure{otool::metrics::rotation};
-        ESP_RETURN_ON_ERROR(ppa_do_scale_rotate_mirror(ctx->ppa_client, &srm_cfg), TAG, "PPA SRM failed");
+        for (uint8_t i = 0; i < in_rects.count; ++i) {
+            const otool::ppa_rect::Rect &in_rect = in_rects.items[i];
+            if (!in_rect.valid()) {
+                return ESP_ERR_INVALID_ARG;
+            }
+            const otool::ppa_rect::Rect out_rect =
+                otool::ppa_rect::map_ccw(in_rect, in_pic_w, in_pic_h, rotation_deg);
+            if (!out_rect.valid() || out_rect.x1 < 0 || out_rect.y1 < 0 ||
+                out_rect.x2 >= out_pic_w || out_rect.y2 >= out_pic_h) {
+                return ESP_ERR_INVALID_ARG;
+            }
+
+            // Configure PPA SRM operation (ESP-IDF's ppa_do_scale_rotate_mirror handles
+            // row-bounded C2M writeback on in_buf and M2C invalidate on out_buf).
+            ppa_srm_oper_config_t srm_cfg = {};
+            srm_cfg.in.buffer = in_buf;
+            srm_cfg.in.pic_w = (uint32_t)in_pic_w;
+            srm_cfg.in.pic_h = (uint32_t)in_pic_h;
+            srm_cfg.in.block_w = (uint32_t)in_rect.width();
+            srm_cfg.in.block_h = (uint32_t)in_rect.height();
+            srm_cfg.in.block_offset_x = (uint32_t)in_rect.x1;
+            srm_cfg.in.block_offset_y = (uint32_t)in_rect.y1;
+            srm_cfg.in.srm_cm = (bytes_per_pixel == 2) ? PPA_SRM_COLOR_MODE_RGB565 : PPA_SRM_COLOR_MODE_RGB888;
+
+            srm_cfg.out.buffer = current_out_buf;
+            srm_cfg.out.buffer_size = ctx->ppa_buf_size;
+            srm_cfg.out.pic_w = (uint32_t)out_pic_w;
+            srm_cfg.out.pic_h = (uint32_t)out_pic_h;
+            srm_cfg.out.block_offset_x = (uint32_t)out_rect.x1;
+            srm_cfg.out.block_offset_y = (uint32_t)out_rect.y1;
+            srm_cfg.out.srm_cm = (bytes_per_pixel == 2) ? PPA_SRM_COLOR_MODE_RGB565 : PPA_SRM_COLOR_MODE_RGB888;
+
+            srm_cfg.rotation_angle = ppa_rotation;
+            srm_cfg.scale_x = 1.0f;
+            srm_cfg.scale_y = 1.0f;
+            srm_cfg.rgb_swap = 0;
+            srm_cfg.byte_swap = ctx->flags.swap_bytes ? true : false;
+            srm_cfg.mode = PPA_TRANS_MODE_BLOCKING;
+
+            ESP_RETURN_ON_ERROR(ppa_do_scale_rotate_mirror(ctx->ppa_client, &srm_cfg), TAG, "PPA SRM failed");
+            out_bounds = otool::ppa_rect::unite(out_bounds, out_rect);
+            rotated_pixels += in_rect.pixels();
+        }
     }
 
-    // PPA wrote RAM, so invalidate CPU cache on the rotated row span before DPI's
+    // PPA wrote RAM, so invalidate CPU cache on the submitted row span before DPI's
     // draw path performs its own writeback. C2M here could overwrite DMA pixels
     // with speculatively cached lines.
     {
         Measure measure{otool::metrics::cache_invalidate};
         const size_t row_bytes = size_t(out_pic_w) * bytes_per_pixel;
-        const size_t raw_start = size_t(out_rect.y1) * row_bytes;
-        const size_t raw_end = size_t(out_rect.y2 + 1) * row_bytes;
+        const size_t raw_start = size_t(out_bounds.y1) * row_bytes;
+        const size_t raw_end = size_t(out_bounds.y2 + 1) * row_bytes;
         const size_t aligned_start = raw_start & ~size_t(63);
         const size_t aligned_end = std::min(ctx->ppa_buf_size, (raw_end + 63) & ~size_t(63));
         if (aligned_end > aligned_start) {
@@ -342,10 +359,10 @@ static esp_err_t ppa_do_rotate_region(otool_disp_ctx_t *ctx, const void *in_buf,
     }
 
     const uint32_t screen_pixels = uint32_t(in_pic_w) * uint32_t(in_pic_h);
-    const uint32_t rotated_pixels = in_rect.pixels();
-    otool::metrics::recorder.record_ppa(rotated_pixels < screen_pixels, rotated_pixels, screen_pixels);
+    otool::metrics::recorder.record_ppa(!in_rects.full && rotated_pixels < screen_pixels,
+                                        rotated_pixels, screen_pixels);
 
-    if (out_rect_out) *out_rect_out = out_rect;
+    if (out_bounds_out) *out_bounds_out = out_bounds;
     *out_buf = current_out_buf;
     return ESP_OK;
 }
@@ -355,9 +372,10 @@ static esp_err_t ppa_do_rotate(otool_disp_ctx_t *ctx, const void *in_buf, lv_are
 {
     const int32_t in_w = lv_area_get_width(area);
     const int32_t in_h = lv_area_get_height(area);
-    const otool::ppa_rect::Rect full{0, 0, in_w - 1, in_h - 1};
+    otool::ppa_rect::RectList full_list{};
+    full_list.set_full(in_w, in_h);
     otool::ppa_rect::Rect out_rect{};
-    ESP_RETURN_ON_ERROR(ppa_do_rotate_region(ctx, in_buf, in_w, in_h, full, rotation, out_buf, &out_rect),
+    ESP_RETURN_ON_ERROR(ppa_do_rotate_regions(ctx, in_buf, in_w, in_h, full_list, rotation, out_buf, &out_rect),
                         TAG, "PPA rotate failed");
     if (rotation != LV_DISPLAY_ROTATION_0) {
         const int rot_deg = (rotation == LV_DISPLAY_ROTATION_90) ? 90
@@ -454,8 +472,14 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
     // DSI panels typically don't support partial updates, must refresh entire screen
     if (ctx->disp_type == OTOOL_DISP_TYPE_DSI && ctx->flags.avoid_tearing) {
 #if OTOOL_LVGL_PORT_PPA_SUPPORTED
-        ctx->frame_dirty = otool::ppa_rect::unite(
-            ctx->frame_dirty, {area->x1, area->y1, area->x2, area->y2});
+        {
+            const bool rot_90_270 =
+                (ctx->current_rotation == LV_DISPLAY_ROTATION_90 ||
+                 ctx->current_rotation == LV_DISPLAY_ROTATION_270);
+            const int32_t lvgl_w = rot_90_270 ? int32_t(ctx->vres) : int32_t(ctx->hres);
+            const int32_t lvgl_h = rot_90_270 ? int32_t(ctx->hres) : int32_t(ctx->vres);
+            ctx->frame_dirty.add({area->x1, area->y1, area->x2, area->y2}, lvgl_w, lvgl_h, 16);
+        }
 #endif
         if (is_last) {
             // Physical screen dimensions (always 720x1280 for this panel)
@@ -483,11 +507,12 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
             }
 
 #if OTOOL_LVGL_PORT_PPA_SUPPORTED
-            otool::ppa_rect::Rect cur_dirty{};
-            otool::ppa_rect::Rect sync_rect{};
-            otool::ppa_rect::Rect out_rect{};
-            // For PPA rotation: rotate only the dirty union(cur, prev) region from
-            // LVGL's buffer (1280x720) into the inactive physical DSI FB (720x1280).
+            otool::ppa_rect::RectList cur_dirty{};
+            otool::ppa_rect::RectList sync_list{};
+            otool::ppa_rect::Rect out_bounds{};
+            // For PPA rotation: rotate only the coalesced disjoint dirty rects
+            // merge(cur, prev) from LVGL's buffer (1280x720) into the inactive
+            // physical DSI FB (720x1280).
             if (ppa_to_fb) {
                 int32_t lvgl_w, lvgl_h;
                 if (ctx->current_rotation == LV_DISPLAY_ROTATION_90 ||
@@ -499,44 +524,40 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
                     lvgl_h = ctx->vres;
                 }
 
-                const otool::ppa_rect::Rect full_rect{0, 0, lvgl_w - 1, lvgl_h - 1};
-                cur_dirty = otool::ppa_rect::clamp_and_align(ctx->frame_dirty, lvgl_w, lvgl_h, 16);
-                const bool force_full = (ctx->ppa_full_sync_frames > 0) || !cur_dirty.valid() || ctx->flags.full_refresh;
+                cur_dirty = ctx->frame_dirty;
+                const bool force_full = (ctx->ppa_full_sync_frames > 0) || cur_dirty.empty() || ctx->flags.full_refresh;
                 if (force_full) {
-                    sync_rect = full_rect;
+                    sync_list.set_full(lvgl_w, lvgl_h);
                 } else {
-                    sync_rect = otool::ppa_rect::clamp_and_align(
-                        otool::ppa_rect::unite(cur_dirty, ctx->prev_frame_dirty), lvgl_w, lvgl_h, 16);
-                    // Promote large dirty areas (>=65% of screen) to a single full-screen pass.
-                    if (uint64_t(sync_rect.pixels()) * 100ULL >= uint64_t(full_rect.pixels()) * 65ULL) {
-                        sync_rect = full_rect;
-                    }
+                    sync_list = cur_dirty;
+                    sync_list.merge_from(ctx->prev_frame_dirty, lvgl_w, lvgl_h, 16);
                 }
 
-                ESP_LOGD(TAG, "PPA rotate: rect=(%ld,%ld)-(%ld,%ld) in=%ldx%ld rot=%d",
-                         (long)sync_rect.x1, (long)sync_rect.y1, (long)sync_rect.x2, (long)sync_rect.y2,
+                ESP_LOGD(TAG, "PPA rotate: rects=%u full=%u px=%lu in=%ldx%ld rot=%d",
+                         (unsigned)sync_list.count, (unsigned)sync_list.full,
+                         (unsigned long)sync_list.total_pixels(),
                          (long)lvgl_w, (long)lvgl_h, ctx->current_rotation);
 
 #if OTOOL_LVGL_PORT_PERF_LOG
                 int64_t ppa_start_us = esp_timer_get_time();
 #endif
-                esp_err_t ret = ppa_do_rotate_region(ctx, color_map, lvgl_w, lvgl_h, sync_rect,
-                                                     ctx->current_rotation, &draw_buf, &out_rect);
+                esp_err_t ret = ppa_do_rotate_regions(ctx, color_map, lvgl_w, lvgl_h, sync_list,
+                                                      ctx->current_rotation, &draw_buf, &out_bounds);
 #if OTOOL_LVGL_PORT_PERF_LOG
                 ppa_us += (uint64_t)(esp_timer_get_time() - ppa_start_us);
 #endif
                 if (ret != ESP_OK) {
                     ESP_LOGE(TAG, "PPA rotation failed: %s", esp_err_to_name(ret));
                     ctx->ppa_full_sync_frames = 2;
-                    ctx->prev_frame_dirty = {};
-                    ctx->frame_dirty = {};
+                    ctx->prev_frame_dirty.clear();
+                    ctx->frame_dirty.clear();
                     lv_disp_flush_ready(drv);
                     return;
                 }
-                submit_x1 = out_rect.x1;
-                submit_y1 = out_rect.y1;
-                submit_x2 = out_rect.x2 + 1;
-                submit_y2 = out_rect.y2 + 1;
+                submit_x1 = out_bounds.x1;
+                submit_y1 = out_bounds.y1;
+                submit_x2 = out_bounds.x2 + 1;
+                submit_y2 = out_bounds.y2 + 1;
             }
 #endif
             ESP_LOGD(TAG, "DSI flush: draw_bitmap(%ld,%ld,%ld,%ld), buf=%p",
@@ -558,8 +579,8 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
                 ESP_LOGE(TAG, "DSI draw_bitmap failed: %s", esp_err_to_name(draw_ret));
 #if OTOOL_LVGL_PORT_PPA_SUPPORTED
                 ctx->ppa_full_sync_frames = 2;
-                ctx->prev_frame_dirty = {};
-                ctx->frame_dirty = {};
+                ctx->prev_frame_dirty.clear();
+                ctx->frame_dirty.clear();
 #endif
                 lv_disp_flush_ready(drv);
                 return;
@@ -570,7 +591,7 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
                 if (ctx->ppa_full_sync_frames > 0) --ctx->ppa_full_sync_frames;
                 ctx->prev_frame_dirty = cur_dirty;
             }
-            ctx->frame_dirty = {};
+            ctx->frame_dirty.clear();
 #endif
 
             if (ctx->trans_sem) {
@@ -693,8 +714,8 @@ static void disp_resolution_changed_cb(lv_event_t *e)
         ctx->current_rotation = lv_display_get_rotation(disp);
 #if OTOOL_LVGL_PORT_PPA_SUPPORTED
         ctx->ppa_full_sync_frames = 2;
-        ctx->prev_frame_dirty = {};
-        ctx->frame_dirty = {};
+        ctx->prev_frame_dirty.clear();
+        ctx->frame_dirty.clear();
 #endif
     }
 }
@@ -706,7 +727,7 @@ static void disp_render_event_cb(lv_event_t* event)
         ctx->render_started_us = now;
         ctx->render_flush_us = 0;
 #if OTOOL_LVGL_PORT_PPA_SUPPORTED
-        ctx->frame_dirty = {};
+        ctx->frame_dirty.clear();
 #endif
     }
     else if (ctx->render_started_us) {

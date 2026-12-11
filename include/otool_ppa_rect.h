@@ -74,4 +74,142 @@ inline Rect map_ccw(const Rect& in, int32_t in_w, int32_t in_h, int rotation_deg
     }
 }
 
+struct RectList {
+    static constexpr uint8_t kMaxRects = 4;
+    Rect items[kMaxRects]{};
+    uint8_t count = 0;
+    bool full = false;
+
+    void clear() {
+        count = 0;
+        full = false;
+    }
+
+    bool empty() const { return count == 0 && !full; }
+
+    void set_full(int32_t max_w, int32_t max_h) {
+        if (max_w <= 0 || max_h <= 0) {
+            clear();
+            return;
+        }
+        items[0] = {0, 0, max_w - 1, max_h - 1};
+        count = 1;
+        full = true;
+    }
+
+    uint32_t total_pixels() const {
+        uint32_t sum = 0;
+        for (uint8_t i = 0; i < count; ++i) {
+            sum += items[i].pixels();
+        }
+        return sum;
+    }
+
+    // Add a dirty rect into up to kMaxRects mutually disjoint aligned rects.
+    // Merges overlapping/touching rects or pairs whose union adds <=25% area,
+    // keeping separate bands (e.g., top-right pulse wave + bottom chart) disjoint.
+    void add(Rect r, int32_t max_w, int32_t max_h, int32_t align = 16) {
+        if (full || !r.valid() || max_w <= 0 || max_h <= 0) {
+            return;
+        }
+        r = clamp_and_align(r, max_w, max_h, align);
+        if (!r.valid()) {
+            return;
+        }
+        if (r.x1 == 0 && r.y1 == 0 && r.x2 == max_w - 1 && r.y2 == max_h - 1) {
+            set_full(max_w, max_h);
+            return;
+        }
+
+        auto should_merge = [](const Rect& a, const Rect& b) -> bool {
+            // Strictly overlapping rects must merge to avoid rotating pixels twice.
+            const bool overlaps =
+                (a.x1 <= b.x2 && b.x1 <= a.x2 &&
+                 a.y1 <= b.y2 && b.y1 <= a.y2);
+            if (overlaps) return true;
+            // Non-overlapping rects merge only when union waste is smaller than
+            // one PPA SRM setup (~50us ~= 2-8k px), never inflating a huge chart
+            // to swallow a distant small box like the top-right pulse wave.
+            const uint64_t u_px = unite(a, b).pixels();
+            const uint64_t sum_px = uint64_t(a.pixels()) + uint64_t(b.pixels());
+            const uint64_t waste = u_px > sum_px ? (u_px - sum_px) : 0;
+            return waste <= 8192ULL;
+        };
+
+        auto absorb = [&](Rect candidate) {
+            bool merged = true;
+            while (merged) {
+                merged = false;
+                for (uint8_t i = 0; i < count; ++i) {
+                    if (should_merge(items[i], candidate)) {
+                        candidate = unite(items[i], candidate);
+                        items[i] = items[--count];
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            if (count < kMaxRects) {
+                items[count++] = candidate;
+                return;
+            }
+            // Capacity exceeded: merge the pair among all kMaxRects+1 rects
+            // with minimum wasted area, then re-coalesce any new overlaps.
+            Rect all[kMaxRects + 1];
+            for (uint8_t i = 0; i < kMaxRects; ++i) all[i] = items[i];
+            all[kMaxRects] = candidate;
+            uint8_t bi = 0, bj = 1;
+            uint64_t best_waste = UINT64_MAX;
+            for (uint8_t i = 0; i < kMaxRects + 1; ++i) {
+                for (uint8_t j = i + 1; j < kMaxRects + 1; ++j) {
+                    const uint64_t u_px = unite(all[i], all[j]).pixels();
+                    const uint64_t s_px = uint64_t(all[i].pixels()) + uint64_t(all[j].pixels());
+                    const uint64_t waste = u_px > s_px ? (u_px - s_px) : 0;
+                    if (waste < best_waste) {
+                        best_waste = waste;
+                        bi = i;
+                        bj = j;
+                    }
+                }
+            }
+            Rect combined = unite(all[bi], all[bj]);
+            count = 0;
+            for (uint8_t i = 0; i < kMaxRects + 1; ++i) {
+                if (i == bi || i == bj) continue;
+                items[count++] = all[i];
+            }
+            bool coalesced = true;
+            while (coalesced) {
+                coalesced = false;
+                for (uint8_t i = 0; i < count; ++i) {
+                    if (should_merge(items[i], combined)) {
+                        combined = unite(items[i], combined);
+                        items[i] = items[--count];
+                        coalesced = true;
+                        break;
+                    }
+                }
+            }
+            items[count++] = combined;
+        };
+
+        absorb(r);
+
+        const uint64_t screen_px = uint64_t(max_w) * uint64_t(max_h);
+        if (uint64_t(total_pixels()) * 100ULL >= screen_px * 75ULL) {
+            set_full(max_w, max_h);
+        }
+    }
+
+    void merge_from(const RectList& other, int32_t max_w, int32_t max_h, int32_t align = 16) {
+        if (full || other.full) {
+            set_full(max_w, max_h);
+            return;
+        }
+        for (uint8_t i = 0; i < other.count; ++i) {
+            add(other.items[i], max_w, max_h, align);
+        }
+    }
+};
+
 }  // namespace otool::ppa_rect
